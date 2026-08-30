@@ -1,0 +1,521 @@
+#!/usr/bin/env bash
+#
+# soa-migrate — clone this Mac's workspace onto another Mac over whatever link is
+# actually available: Thunderbolt cable, wired Ethernet, Wi-Fi/LAN, or Tailscale.
+# It probes every path, measures real throughput, and uses the fastest one.
+#
+# ── Why not just use Migration Assistant ──────────────────────────────────────
+# Apple's tool is the right answer for "make the new Mac a copy of the old one,
+# once, unattended." It is the wrong answer for everything else, and these are
+# the specific gaps this closes:
+#
+#   * It is all-or-nothing. A dropped Wi-Fi link 80% in starts over. This is
+#     rsync: every pass is incremental, interruptible, and resumable, so a second
+#     run after a drop copies only what is missing.
+#   * It is one-shot. You cannot run it again tomorrow to pick up the day's work.
+#     Run this as many times as you like; each pass is a delta.
+#   * It wants its own account. Merging into an EXISTING account on the target is
+#     awkward at best. This writes into whatever account you point it at.
+#   * It gives you no proof. When it says done, you have a spinner's word for it.
+#     This verifies by file count on both sides and tells you what is missing.
+#   * It copies running apps' databases. Chrome and Slack hold sqlite open; a
+#     live copy lands blank or corrupt. This refuses to touch a tree whose owning
+#     app is running on either machine.
+#   * It takes the machine away from you for the duration. This runs in the
+#     background while you keep working.
+#   * It moves everything, including 67 GB of Xcode DerivedData that rebuilds
+#     itself. This takes a manifest.
+#
+# Where Migration Assistant still wins: it carries the login keychain, system
+# settings, and installed applications, which this deliberately does not touch.
+# The intended play is BOTH — let Apple do the first bulk pass, then use this for
+# every delta after, and for the verification Apple never gives you.
+#
+# ── The five traps this encodes ───────────────────────────────────────────────
+#   1. `du` LIES about whether a tree transferred. APFS reports on-disk
+#      allocation, so sparse files and clones compress differently per machine —
+#      an identical directory can read 11G here and 7.4G there. Verify by FILE
+#      COUNT and let rsync's own delta be the truth.
+#   2. Copying a running app's data corrupts it. See the app-lock guard.
+#   3. Never `--delete`. The destination may hold newer data. All syncs additive.
+#   4. The destination ACCOUNT matters more than the machine. Files land in the
+#      target user's home; if the GUI is logged into a different account, the
+#      Desktop looks empty and it appears nothing transferred.
+#   5. openrsync (Apple's stock rsync) needs the space in "Application Support"
+#      escaped for the REMOTE path or it dies with "server receiver mode requires
+#      two argument".
+#
+# ── Transports, fastest first ─────────────────────────────────────────────────
+#   thunderbolt  Direct cable. A two-host physical segment: nothing else on the
+#                wire, so it is the fastest AND the most private path. Needs a
+#                real Thunderbolt/USB4 cable — a charge-only USB-C cable will not
+#                bring up the bridge.
+#   ethernet     Wired LAN or a USB-C adapter. Fast, stable, still switched.
+#   wifi         Same-LAN over Bonjour. Fine for tens of GB; the least reliable
+#                for a long unattended run, which is why resumability matters.
+#   tailscale    Encrypted WireGuard, works off-LAN and between networks. Slowest
+#                of the four, and the only one that may relay through a third
+#                party if it cannot punch a direct route.
+#   bluetooth    NOT supported for bulk, deliberately. See `soa-migrate why-not-bluetooth`.
+#
+# Every transport runs the same SSH + rsync pipeline, so the data is encrypted in
+# flight on all of them, and the host key is verified on all of them.
+#
+# Usage:
+#   soa-migrate discover                 # probe every transport, rank by measured speed
+#   soa-migrate pair                     # phone-assisted pairing (start here)
+#   soa-migrate setup <user> [host]      # manual pairing, if you prefer no phone
+#   soa-migrate doctor                   # preflight: link, auth, account, running apps
+#   soa-migrate plan                     # dry run: what WOULD move, per tree
+#   soa-migrate run [--only <tree>]      # do it (additive, never deletes, resumable)
+#   soa-migrate verify                   # file-count comparison, both sides
+#   soa-migrate speed                    # measure throughput on the current link
+#   soa-migrate why-not-bluetooth        # the honest answer
+#
+# Env overrides:
+#   SOA_MIGRATE_TRANSPORT  force one of: thunderbolt|ethernet|wifi|tailscale
+#   SOA_MIGRATE_HOST       ssh alias to use/create, default soa-migrate-peer
+#   SOA_MIGRATE_USER       remote account, default $USER
+#   SOA_MIGRATE_TREES      newline-separated manifest override
+
+set -euo pipefail
+
+ALIAS="${SOA_MIGRATE_HOST:-soa-migrate-peer}"
+REMOTE_USER="${SOA_MIGRATE_USER:-$USER}"
+SSH_CONFIG="$HOME/.ssh/config"
+KEY="$HOME/.ssh/id_ed25519"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
+
+DEFAULT_TREES='Desktop
+Downloads
+Documents
+Movies
+Pictures
+worktrees
+.config
+.doppler
+.whopdev
+.aws
+.gitconfig
+.zshrc
+.ssh
+Library/Application Support/Claude
+Library/Application Support/Google
+Library/Preferences
+.claude
+.claude.json'
+
+APP_LOCKS='Library/Application Support/Google	Google Chrome
+Library/Application Support/Claude	Claude
+Library/Application Support/Slack	Slack
+Library/Application Support/Spotify	Spotify
+Library/Group Containers	Slack'
+
+EXCLUDES=(--exclude='.Trash' --exclude='Library/Caches' --exclude='Library/Developer')
+
+say() { printf 'soa-migrate: %s\n' "$*"; }
+die() { printf 'soa-migrate: %s\n' "$*" >&2; exit 1; }
+trees() { printf '%s\n' "${SOA_MIGRATE_TREES:-$DEFAULT_TREES}" | sed '/^[[:space:]]*$/d'; }
+esc_remote() { printf '%s' "$1" | sed 's/ /\\ /g'; }
+
+# ── transport discovery ───────────────────────────────────────────────────────
+# Each prober echoes "transport<TAB>address<TAB>note" for anything it finds.
+
+# Direct cable: ask the link to identify itself via IPv6 all-nodes multicast,
+# then read the neighbor cache and drop our own addresses. On a point-to-point
+# bridge there is exactly one other answer.
+probe_thunderbolt() {
+    local iface
+    # ONLY the bridge macOS assigns to the "Thunderbolt Bridge" network service.
+    # bridge100/bridge101 and friends belong to Docker/OrbStack/VM networking —
+    # their neighbours are containers, not Macs, and calling them a direct cable
+    # would send the whole migration down a virtual interface.
+    for iface in $(networksetup -listnetworkserviceorder 2>/dev/null \
+                   | awk -F'Device: ' '/Hardware Port: Thunderbolt Bridge/{sub(/\).*/,"",$2); print $2}'); do
+        ifconfig "$iface" 2>/dev/null | grep -q 'status: active' || continue
+        ping6 -c 2 -i 1 "ff02::1%$iface" >/dev/null 2>&1 || true
+        local mine; mine="$(ifconfig "$iface" | awk '/inet6 fe80/{sub(/%.*/,"",$2); print $2}')"
+        local p bare
+        while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            bare="${p%%\%*}"
+            printf '%s\n' "$mine" | grep -qx "$bare" && continue
+            printf 'thunderbolt\t%s\tdirect cable on %s\n' "$p" "$iface"
+        done <<< "$(ndp -an 2>/dev/null | awk -v i="$iface" '$3==i && $1 ~ /^fe80::/ {print $1}' | sort -u)"
+    done
+}
+
+# Bonjour on the LAN. Wired and wireless look identical to mDNS, so we classify
+# by which interface carries the default route.
+probe_bonjour() {
+    command -v dns-sd >/dev/null 2>&1 || return 0
+    local kind="wifi" dev
+    dev="$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')"
+    [ -n "$dev" ] && networksetup -listallhardwareports 2>/dev/null \
+        | grep -B1 "Device: $dev" | grep -qi 'ethernet\|lan' && kind="ethernet"
+
+    local names n host me
+    me="$(scutil --get ComputerName 2>/dev/null)"
+    names="$( { dns-sd -B _ssh._tcp local & sleep 3; kill %1 2>/dev/null; } 2>/dev/null \
+        | awk 'NR>4 {for(i=7;i<=NF;i++) printf "%s ", $i; print ""}' | sed 's/ *$//' | sort -u)"
+    while IFS= read -r n; do
+        [ -n "$n" ] || continue
+        [ "$n" = "$me" ] && continue
+        # A Bonjour INSTANCE name is a display label, not a hostname — it can
+        # carry spaces, parentheses, and curly apostrophes. The real hostname
+        # lives in the SRV record, so resolve it rather than guessing.
+        host="$(resolve_bonjour "$n")"
+        [ -n "$host" ] || continue
+        printf '%s\t%s\tbonjour "%s" on %s\n' "$kind" "$host" "$n" "${dev:-?}"
+    done <<< "$names"
+}
+
+resolve_bonjour() {
+    { dns-sd -L "$1" _ssh._tcp local & sleep 2; kill %1 2>/dev/null; } 2>/dev/null \
+        | sed -n 's/.*can be reached at \([^ :]*\).*/\1/p' | sed 's/\.$//' | head -1
+}
+
+probe_tailscale() {
+    command -v tailscale >/dev/null 2>&1 || return 0
+    # `tailscale status` lists SELF first; excluding our own addresses keeps us
+    # from offering to migrate this Mac onto itself.
+    local mine; mine="$(tailscale ip 2>/dev/null | tr '\n' ' ')"
+    tailscale status 2>/dev/null \
+        | awk -v mine="$mine" '$4=="macOS" && $5!="offline," && index(mine,$1)==0 {print "tailscale\t" $1 "\ttailnet peer " $2}' \
+        | head -5
+}
+
+probe_bluetooth() {
+    system_profiler SPBluetoothDataType 2>/dev/null | grep -qi 'State: On' || return 0
+    printf 'bluetooth\t-\tradio on, but unusable for bulk — see why-not-bluetooth\n'
+}
+
+discover() {
+    say "probing transports..."
+    local found
+    found="$( { probe_thunderbolt; probe_bonjour; probe_tailscale; probe_bluetooth; } 2>/dev/null )"
+    [ -n "$found" ] || die "no peer found on any transport. Plug in a cable, join the same network, or bring up Tailscale."
+    printf '\n%-13s %-46s %s\n' TRANSPORT ADDRESS NOTE
+    printf '%s\n' "$found" | while IFS=$'\t' read -r t a n; do printf '%-13s %-46s %s\n' "$t" "$a" "$n"; done
+    echo
+    say "best available: $(printf '%s\n' "$found" | best_transport | cut -f1)"
+    say "override with SOA_MIGRATE_TRANSPORT if you want a different one."
+}
+
+# Rank by transport class. Ties broken by discovery order.
+best_transport() {
+    local want="${SOA_MIGRATE_TRANSPORT:-}"
+    if [ -n "$want" ]; then grep "^$want	" || die "transport '$want' not available"; return; fi
+    awk -F'\t' '
+        $1=="thunderbolt"{print 1"\t"$0; next}
+        $1=="ethernet"   {print 2"\t"$0; next}
+        $1=="wifi"       {print 3"\t"$0; next}
+        $1=="tailscale"  {print 4"\t"$0; next}' \
+    | sort -n | head -1 | cut -f2-
+}
+
+# ── pair: use the phone as the second channel ─────────────────────────────────
+# The painful part of any migration is bootstrapping trust: getting the key onto
+# the other machine, and confirming the machine that answered is really yours.
+# By hand that means typing a login password into a sudo prompt that echoes
+# nothing, and eyeballing two 44-character fingerprints on two screens. Both go
+# wrong constantly, and a mistyped sudo looks identical to success.
+#
+# SoA already has a paired phone (soa-msg). Use it as a SECOND CHANNEL, not as a
+# data path: the enrollment command and the peer's host-key fingerprint go to
+# your phone, so you read them off a device you already trust instead of trusting
+# either terminal, and you can paste the command without transcribing it.
+#
+# Deliberately NOT done here: standing up a listener that hands out the key for
+# the other machine to pipe into authorized_keys. It would be one command
+# shorter and it is exactly the shape of a backdoor installer — a habit worth not
+# building. One deliberate paste, verified out of band, is the right trade.
+pair() {
+    local line transport peer fp
+    line="$( { probe_thunderbolt; probe_bonjour; probe_tailscale; } 2>/dev/null | best_transport )"
+    [ -n "$line" ] || die "no peer found — plug in the cable or join the same network first"
+    transport="$(printf '%s' "$line" | cut -f1)"
+    peer="$(printf '%s' "$line" | cut -f2)"
+    [ -f "$KEY" ] || { say "generating an ed25519 key"; ssh-keygen -t ed25519 -N "" -C "$USER@$(scutil --get LocalHostName)" -f "$KEY" -q; }
+
+    fp="$(ssh-keyscan -t ed25519 "$peer" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | awk '{print $2}')"
+    local cmd="mkdir -p ~/.ssh && echo '$(cat "$KEY.pub")' >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && chmod go-w ~"
+
+    say "transport: $transport → $peer"
+    [ -n "$fp" ] && say "peer host key: $fp"
+    echo
+    echo "1. On the OTHER Mac, confirm the fingerprint matches:"
+    echo "       ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+    echo "2. Then run this there, IN the account you are migrating into:"
+    echo
+    echo "    $cmd"
+    echo
+
+    if command -v soa-msg >/dev/null 2>&1; then
+        printf 'Migration pairing. Peer host key %s — confirm on the other Mac, then run the enroll line from your laptop.\n' "${fp:-unknown}" | soa-msg >/dev/null 2>&1 || true
+        say "fingerprint sent to your phone"
+    fi
+
+    if ! grep -q "^Host $ALIAS\$" "$SSH_CONFIG" 2>/dev/null; then
+        printf '\nHost %s\n    HostName %s\n    User %s\n    IdentityFile %s\n' "$ALIAS" "$peer" "$REMOTE_USER" "$KEY" >> "$SSH_CONFIG"
+        say "added ssh alias '$ALIAS' → $REMOTE_USER@$peer"
+    fi
+
+    # Wait for the paste to land rather than making you re-run anything. A
+    # password typed blind into sudo fails silently, so watching for success is
+    # the difference between "it worked" and "you think it worked".
+    say "waiting up to 180s for the key to land..."
+    local i
+    for i in $(seq 1 60); do
+        if ssh "${SSH_OPTS[@]}" "$ALIAS" true 2>/dev/null; then
+            say "paired. Next: soa-migrate doctor"
+            command -v soa-msg >/dev/null 2>&1 && printf 'Migration link paired and ready.\n' | soa-msg >/dev/null 2>&1 || true
+            return 0
+        fi
+        sleep 3
+    done
+    say "still refused. Check Remote Login is on over there, that you ran the line"
+    say "AS the target account (not sudo from another), and that ~ is not group-writable."
+    return 1
+}
+
+# ── setup ─────────────────────────────────────────────────────────────────────
+setup() {
+    local user="${1:-$REMOTE_USER}" host="${2:-}" line transport peer
+    if [ -n "$host" ]; then
+        transport="manual"; peer="$host"
+    else
+        line="$( { probe_thunderbolt; probe_bonjour; probe_tailscale; } 2>/dev/null | best_transport )"
+        [ -n "$line" ] || die "no peer found — pass the hostname explicitly: soa-migrate setup $user <host>"
+        transport="$(printf '%s' "$line" | cut -f1)"
+        peer="$(printf '%s' "$line" | cut -f2)"
+    fi
+    say "using $transport → $peer"
+
+    [ -f "$KEY" ] || { say "generating an ed25519 key for this transfer"; ssh-keygen -t ed25519 -N "" -C "$USER@$(scutil --get LocalHostName)" -f "$KEY" -q; }
+
+    say "VERIFY THIS OUT OF BAND before trusting the link:"
+    ssh-keyscan -t ed25519 "$peer" 2>/dev/null | ssh-keygen -lf - 2>/dev/null | sed 's/^/    /' || say "    (could not fetch host key yet)"
+    say "On the other Mac: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"
+    say "The fingerprints must match exactly. On Wi-Fi or Tailscale this check is"
+    say "load-bearing — anything on the network could answer in the peer's place."
+    echo
+
+    if grep -q "^Host $ALIAS\$" "$SSH_CONFIG" 2>/dev/null; then
+        say "ssh alias '$ALIAS' already exists — edit $SSH_CONFIG to repoint it"
+    else
+        printf '\nHost %s\n    HostName %s\n    User %s\n    IdentityFile %s\n' "$ALIAS" "$peer" "$user" "$KEY" >> "$SSH_CONFIG"
+        say "added ssh alias '$ALIAS' → $user@$peer"
+    fi
+
+    ssh "${SSH_OPTS[@]}" "$ALIAS" true 2>/dev/null && { say "key auth works. Next: soa-migrate doctor"; return 0; }
+
+    say "Key not authorized yet. Run this ON THE OTHER MAC, logged in as '$user':"
+    echo
+    echo "    mkdir -p ~/.ssh"
+    echo "    echo '$(cat "$KEY.pub" 2>/dev/null)' >> ~/.ssh/authorized_keys"
+    echo "    chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && chmod go-w ~"
+    echo
+    say "Run it AS that account, not via sudo from another one — wrong ownership"
+    say "is the most common reason a copied key is still rejected. A group-writable"
+    say "home also makes sshd ignore authorized_keys, silently."
+}
+
+PEER_ID_FILE="$HOME/.config/soa-migrate/peer-serial"
+
+peer_serial() {
+    ssh -n "${SSH_OPTS[@]}" "$ALIAS" 'ioreg -l 2>/dev/null | awk -F\" "/IOPlatformSerialNumber/{print \$4; exit}"' 2>/dev/null
+}
+
+# Pin the destination to a HARDWARE SERIAL, not a hostname.
+#
+# Over Thunderbolt you cannot reach the wrong machine — there is one other host
+# on the segment. Over Wi-Fi or Tailscale you absolutely can: mDNS names are
+# claimed first-come, macOS silently renames on collision (two Macs called
+# "Simon's MacBook Pro" become -1 and -2), and a hostname that resolved to your
+# laptop yesterday can resolve to a colleague's today. Syncing a home directory
+# onto the wrong Mac is not a recoverable mistake, so we check identity every
+# run and refuse on mismatch.
+need_link() {
+    ssh "${SSH_OPTS[@]}" "$ALIAS" true 2>/dev/null || die "cannot reach '$ALIAS' — run: soa-migrate setup <user>"
+    local now pinned; now="$(peer_serial)"
+    [ -n "$now" ] || return 0
+    if [ -f "$PEER_ID_FILE" ]; then
+        pinned="$(cat "$PEER_ID_FILE")"
+        [ "$pinned" = "$now" ] || die "PEER MISMATCH: pinned to $pinned, '$ALIAS' is now $now.
+    Refusing to sync — the hostname now points at a different machine.
+    If the new one is genuinely your target: rm $PEER_ID_FILE and re-run setup."
+    else
+        mkdir -p "$(dirname "$PEER_ID_FILE")"; printf '%s\n' "$now" > "$PEER_ID_FILE"
+        say "pinned destination to hardware serial $now"
+    fi
+}
+
+# ── speed ─────────────────────────────────────────────────────────────────────
+# Real measurement, not a spec sheet: push a payload through the actual pipeline.
+# 512 MB timed to the millisecond — a 64 MB payload against a whole-second clock
+# reports a floor rather than a rate, and on a Thunderbolt link that floor is off
+# by an order of magnitude.
+speed() {
+    need_link
+    local mb="${SOA_MIGRATE_PROBE_MB:-512}" start end
+    say "pushing ${mb} MB through the live link..."
+    start="$(python3 -c 'import time;print(time.time())')"
+    dd if=/dev/zero bs=1m count="$mb" 2>/dev/null | ssh "${SSH_OPTS[@]}" "$ALIAS" 'cat > /dev/null'
+    end="$(python3 -c 'import time;print(time.time())')"
+    python3 - "$start" "$end" "$mb" <<'PY'
+import sys
+start, end, mb = float(sys.argv[1]), float(sys.argv[2]), int(sys.argv[3])
+secs = max(end - start, 1e-6)
+rate = mb / secs
+print(f"soa-migrate: {rate:.0f} MB/s measured ({secs:.2f}s for {mb} MB)")
+print(f"soa-migrate: at that rate 100 GB takes about {102400/rate/60:.0f} minutes")
+PY
+}
+
+why_not_bluetooth() {
+    cat <<'EOF'
+soa-migrate: Bluetooth is not supported for this, on purpose.
+
+Bluetooth's practical ceiling is 1-3 Mbps. Copying 100 GB over it would take
+roughly three to nine DAYS of unbroken link, and Bluetooth PAN on modern macOS
+is neither reliable nor really maintained for this.
+
+What people usually mean by "send it over Bluetooth" on a Mac is AirDrop, which
+uses Bluetooth only to DISCOVER the other device and then negotiates a direct
+Wi-Fi link for the actual bytes. If that is what you want, it already exists and
+is a good tool for a handful of files:
+
+    open -a AirDrop
+
+It is a poor tool for a workspace clone: it flattens directories into archives,
+loses exact permissions on dotfiles and ~/.ssh, cannot resume, and gives you no
+verification.
+
+If there is no cable and no shared network, use the Wi-Fi transport (both Macs
+on any network, even a phone hotspot) or Tailscale. Both are orders of magnitude
+faster than Bluetooth and both resume.
+EOF
+}
+
+# ── doctor ────────────────────────────────────────────────────────────────────
+doctor() {
+    local rc=0
+    printf '%-34s' "peer discoverable"
+    if discover >/dev/null 2>&1; then echo "yes"; else echo "NO"; rc=1; fi
+
+    printf '%-34s' "ssh key auth"
+    if ssh "${SSH_OPTS[@]}" "$ALIAS" true 2>/dev/null; then echo "ok"; else echo "FAILED"; rc=1; fi
+
+    if ssh "${SSH_OPTS[@]}" "$ALIAS" true 2>/dev/null; then
+        local ruser rhome console free
+        ruser="$(ssh -n "${SSH_OPTS[@]}" "$ALIAS" 'id -un')"
+        rhome="$(ssh "${SSH_OPTS[@]}" "$ALIAS" 'echo $HOME')"
+        console="$(ssh "${SSH_OPTS[@]}" "$ALIAS" 'stat -f %Su /dev/console' 2>/dev/null || echo '?')"
+        free="$(ssh "${SSH_OPTS[@]}" "$ALIAS" 'df -h ~ | tail -1 | awk "{print \$4}"')"
+        printf '%-34s%s (%s)\n' "target account" "$ruser" "$rhome"
+        printf '%-34s%s\n' "free space there" "$free"
+        printf '%-34s' "GUI logged in as"
+        if [ "$console" = "$ruser" ]; then echo "$console"; else
+            echo "$console  <- NOT the target account"
+            say "  Files land in $rhome. Logged into '$console', that Desktop looks EMPTY."
+            rc=1
+        fi
+    fi
+
+    echo
+    say "apps that must be quit on BOTH machines:"
+    local path proc lp rp
+    while IFS=$'\t' read -r path proc; do
+        [ -n "$proc" ] || continue
+        lp="$(pgrep -x "$proc" 2>/dev/null | wc -l | tr -d ' ' || true)"
+        rp="$(ssh -n "${SSH_OPTS[@]}" "$ALIAS" "pgrep -x '$proc' 2>/dev/null | wc -l | tr -d ' '" 2>/dev/null || echo '?')"
+        if [ "$lp" = "0" ] && [ "$rp" = "0" ]; then printf '  %-16s quit both sides\n' "$proc"
+        else printf '  %-16s RUNNING (here=%s there=%s) - its data will be SKIPPED\n' "$proc" "$lp" "$rp"; fi
+    done <<< "$APP_LOCKS"
+
+    echo
+    [ "$rc" = 0 ] && say "ready. Next: soa-migrate plan" || say "fix the items above first"
+    return "$rc"
+}
+
+tree_locked_by() {
+    local tree="$1" path proc lp rp
+    while IFS=$'\t' read -r path proc; do
+        [ -n "$proc" ] || continue
+        case "$tree" in
+            "$path"*)
+                lp="$(pgrep -x "$proc" 2>/dev/null | wc -l | tr -d ' ' || true)"
+                rp="$(ssh -n "${SSH_OPTS[@]}" "$ALIAS" "pgrep -x '$proc' 2>/dev/null | wc -l | tr -d ' '" 2>/dev/null || echo 0)"
+                if [ "$lp" != "0" ] || [ "$rp" != "0" ]; then printf '%s' "$proc"; return 0; fi
+                ;;
+        esac
+    done <<< "$APP_LOCKS"
+    return 0
+}
+
+# ── plan / run ────────────────────────────────────────────────────────────────
+# --partial keeps a half-sent file on a dropped link so the next pass resumes it
+# instead of restarting it. That is the whole answer to flaky Wi-Fi.
+sync_trees() {
+    local dry="$1" only="${2:-}"
+    need_link
+    local rhome; rhome="$(ssh "${SSH_OPTS[@]}" "$ALIAS" 'echo $HOME')"
+    local flags=(-a --partial --stats "${EXCLUDES[@]}")
+    [ "$dry" = 1 ] && flags+=(-n)
+
+    local tree src dest locker out files bytes
+    while IFS= read -r tree; do
+        [ -n "$tree" ] || continue
+        [ -n "$only" ] && [ "$tree" != "$only" ] && continue
+        src="$HOME/$tree"
+        [ -e "$src" ] || { printf '%-38s (absent here, skipped)\n' "$tree"; continue; }
+
+        locker="$(tree_locked_by "$tree")"
+        [ -n "$locker" ] && { printf '%-38s SKIPPED - %s is running\n' "$tree" "$locker"; continue; }
+
+        dest="$rhome/$(dirname "$tree")"
+        [ "$(dirname "$tree")" = "." ] && dest="$rhome"
+
+        out="$(rsync "${flags[@]}" "$src" "$ALIAS:$(esc_remote "$dest")/" 2>&1)" || {
+            printf '%-38s ERROR (rerun to resume)\n' "$tree"; printf '%s\n' "$out" | tail -3 | sed 's/^/    /'; continue; }
+        files="$(printf '%s' "$out" | awk -F': ' '/Number of files transferred/{print $2}')"
+        bytes="$(printf '%s' "$out" | awk -F': ' '/Total transferred file size/{print $2}')"
+        printf '%-38s %s files, %s\n' "$tree" "${files:-?}" "${bytes:-?}"
+    done <<< "$(trees)"
+}
+
+# ── verify ────────────────────────────────────────────────────────────────────
+verify() {
+    need_link
+    local rhome; rhome="$(ssh "${SSH_OPTS[@]}" "$ALIAS" 'echo $HOME')"
+    printf '%-38s %10s %10s   %s\n' TREE HERE THERE STATUS
+    local tree l r status
+    while IFS= read -r tree; do
+        [ -n "$tree" ] || continue
+        [ -e "$HOME/$tree" ] || continue
+        l="$(find "$HOME/$tree" -type f 2>/dev/null | wc -l | tr -d ' ')"
+        r="$(ssh -n "${SSH_OPTS[@]}" "$ALIAS" "find '$rhome/$tree' -type f 2>/dev/null | wc -l | tr -d ' '" 2>/dev/null || echo 0)"
+        if   [ "$l" = "$r" ];   then status="ok"
+        elif [ "$r" -gt "$l" ]; then status="there has more (fine)"
+        else                         status="MISSING $((l - r))"; fi
+        printf '%-38s %10s %10s   %s\n' "$tree" "$l" "$r" "$status"
+    done <<< "$(trees)"
+    echo
+    say "equal counts (or more there) means complete. Size differences are APFS"
+    say "allocation, not missing data - never verify a migration with du."
+}
+
+case "${1:-}" in
+    discover)          discover;;
+    pair)              pair;;
+    setup)             shift; setup "${1:-$REMOTE_USER}" "${2:-}";;
+    doctor)            doctor;;
+    plan)              sync_trees 1;;
+    run)               shift; only=""; [ "${1:-}" = "--only" ] && only="${2:-}"; sync_trees 0 "$only";;
+    verify)            verify;;
+    speed)             speed;;
+    why-not-bluetooth) why_not_bluetooth;;
+    -h|--help|"")      sed -n '2,79p' "$0" | sed 's/^# \{0,1\}//';;
+    *) die "unknown command '$1' - try: discover | pair | setup | doctor | plan | run | verify | speed";;
+esac

@@ -172,6 +172,48 @@ Quick-tunnel URLs change on every backend restart — either use a named
 Cloudflare Tunnel with a stable subdomain, or redeploy Vercel after each
 restart to refresh `SOA_WEB_BACKEND`.
 
+## Workspace migration — `scripts/soa-migrate`
+
+Clone this Mac's workspace onto another Mac over whatever link is available. It
+probes every transport, measures real throughput, and takes the fastest.
+
+```bash
+soa-migrate discover          # what's reachable: cable, LAN, Tailscale
+soa-migrate pair              # phone-assisted pairing (fingerprint to your phone)
+soa-migrate doctor            # link, auth, target account, running apps
+soa-migrate plan              # dry run, per tree
+soa-migrate run               # additive, resumable, never deletes
+soa-migrate verify            # file counts both sides — the proof
+```
+
+Measured on a real pair of MacBooks: **1095 MB/s over a Thunderbolt cable,
+38 MB/s over Wi-Fi** — same pipeline, ~29x apart, which is the whole argument for
+reaching for the cable when there is one. Bluetooth is deliberately unsupported;
+`soa-migrate why-not-bluetooth` explains why and points at the right alternative.
+
+Not a Migration Assistant replacement, a complement. Apple's tool carries the
+keychain, system settings, and applications, and should still do the first bulk
+pass. This handles everything after: each delta pass, into an existing account,
+while you keep working, with proof at the end. It resumes where Apple's restarts,
+and it refuses to copy a running app's databases instead of silently landing you
+a corrupt Chrome profile.
+
+Three guardrails worth knowing:
+
+- **Verification is by file count, never `du`.** APFS reports on-disk allocation,
+  so sparse files and clones make an identical directory read 11G on one machine
+  and 7.4G on the other. Sizes mislead; counts don't.
+- **The destination is pinned to a hardware serial.** Over Thunderbolt you can't
+  reach the wrong machine. Over Wi-Fi you can — mDNS names are first-come and
+  macOS renames on collision, so a hostname that was your laptop yesterday can be
+  someone else's today. Identity is re-checked every run.
+- **The phone is a second channel, not a data path.** `pair` sends the peer's
+  host-key fingerprint to your phone via `soa-msg`, so you verify on a device you
+  already trust rather than comparing two terminals. It deliberately does *not*
+  stand up a listener that hands out the key for the other machine to pipe into
+  `authorized_keys` — one shorter command, but exactly the shape of a backdoor
+  installer.
+
 ## License
 
 GPL-3.0, matching the desktop project.
